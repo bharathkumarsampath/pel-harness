@@ -15,7 +15,8 @@
 """PLE harness (skeleton): one model, three tools, one loop.
 
 The model gets the task and three tools that act in the task container: bash,
-read_file and write_file. Each tool call runs there and its result goes back to
+read_file and write_file, plus the task's own MCP tools when it serves any
+(project apps such as documents, spreadsheets, email and CAD). Each tool call runs there and its result goes back to
 the model, until the model answers without calling a tool. That answer is the
 final message.
 
@@ -65,6 +66,10 @@ CUT_KEEP = 1000  # characters a tool result keeps once the context is full
 # times in a row an empty or cut-off reply gets a "continue" before the run
 # stops
 MAX_NUDGES = 3
+# MCP tools are offered directly as functions while their schemas fit in this
+# many characters of JSON; past that the model gets mcp_list and mcp_call.
+MCP_DIRECT_CHARS = 40_000
+MCP_RESULT_CHARS = 20_000
 # lower it for a small context window
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 # Claude caches a prompt prefix only when marked with cache_control. Each call
@@ -83,6 +88,10 @@ client = openai.AsyncOpenAI(
     api_key=os.environ.get("OPENAI_API_KEY")
     or os.environ.get("MODEL_API_KEY")
     or "no-model-configured",
+    # The evaluator sets both; MODEL_* alone is enough for a local run.
+    base_url=os.environ.get("OPENAI_BASE_URL")
+    or os.environ.get("MODEL_BASE_URL")
+    or None,
     max_retries=5,
     timeout=1800,
 )
@@ -91,7 +100,7 @@ SYSTEM = """You are an expert engineer working on a task in a Linux container wi
 act inside it, and bash starts in {workdir}. Read the task and the files it points to before you start. Compute with \
 code, not by hand. Write each deliverable exactly where and in the format the task asks, then open it again to check \
 it. When you are done, reply without calling a tool: a short summary of each deliverable, where it is, and the key \
-results."""
+results.{mcp}"""
 
 
 def tool(name, description, **params):
@@ -185,7 +194,141 @@ def marked(messages):
   return out
 
 
-async def run_tool(session, fn):
+class MCPServer(taskbridge.MCPClient):
+  """One of the task's MCP servers, with its tool list."""
+
+  def __init__(self, session, spec):
+    super().__init__(session, spec["url"], client="pel-harness")
+    self.name = str(spec.get("name") or "mcp")
+    self.tools = []
+
+  async def start(self):
+    """Runs the MCP handshake and fetches this server's tools."""
+    await self.initialize()
+    self.tools = await self.list_tools()
+
+  async def call(self, name, arguments):
+    """Calls one tool on this server and formats its result as text."""
+    result = await self.call_tool(name, arguments)
+    parts = []
+    content = result.get("content") if isinstance(result.get("content"), list) else []
+    for item in content:
+      kind = item.get("type") if isinstance(item, dict) else None
+      if kind == "text":
+        parts.append(str(item.get("text", "")))
+      elif kind in ("resource", "resource_link"):
+        parts.append(json.dumps(item)[:MCP_RESULT_CHARS])
+      else:
+        parts.append(f"[{kind or 'unknown'} content not shown]")
+    if not parts and result.get("structuredContent") is not None:
+      parts.append(json.dumps(result["structuredContent"]))
+    text = "\n".join(parts) or "(no content)"
+    return f"error: {text}" if result.get("isError") else text
+
+
+async def connect_mcp(session):
+  """Connects every MCP server the task offers.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+
+  Returns:
+    A dict of server name to `MCPServer`. A server that fails to start is
+    logged and left out, so a broken app never takes the task down with it.
+  """
+  servers = {}
+  for spec in session.mcp_servers:
+    if not isinstance(spec, dict) or not isinstance(spec.get("url"), str):
+      continue
+    server = MCPServer(session, spec)
+    try:
+      await server.start()
+    except (taskbridge.TaskError, taskbridge.MCPError, ValueError) as exc:
+      await session.log(
+          f"MCP server {server.name} unavailable: {type(exc).__name__}: {exc}"
+      )
+      continue
+    servers[server.name] = server
+    await session.log(f"MCP server {server.name}: {len(server.tools)} tools")
+  return servers
+
+
+def mcp_tools(servers):
+  """Builds the tool definitions for the task's MCP tools.
+
+  Small catalogs are offered directly, one function per tool. A large catalog
+  would cost more context than it is worth, so past `MCP_DIRECT_CHARS` the model
+  gets `mcp_list` and `mcp_call` instead.
+
+  Args:
+    servers: Dict of server name to `MCPServer`.
+
+  Returns:
+    A list of OpenAI function-tool definitions.
+  """
+  direct, listed = [], []
+  for name, server in servers.items():
+    for tool in server.tools:
+      qualified = f"{name}__{tool['name']}"
+      listed.append(f"{qualified}: {tool['description'][:160]}")
+      direct.append({
+          "type": "function",
+          "function": {
+              "name": qualified,
+              "description": tool["description"][:1000] or qualified,
+              "parameters": tool["inputSchema"]
+              or {"type": "object", "properties": {}},
+          },
+      })
+  if direct and len(json.dumps(direct)) <= MCP_DIRECT_CHARS:
+    return direct
+  if not listed:
+    return []
+  return [
+      tool("mcp_list", "List the task's MCP tools with their names.", query="string"),
+      tool(
+          "mcp_call",
+          "Call one MCP tool by its qualified name, e.g. codes__lookup_code.",
+          tool="string",
+          arguments="object",
+      ),
+  ]
+
+
+def mcp_prompt(servers):
+  """Returns the system-prompt section describing the MCP tools, if any."""
+  if not servers:
+    return ""
+  names = ", ".join(sorted(servers))
+  return (
+      " The task also serves project applications as MCP tools (servers: "
+      f"{names}). Use them for the documents, spreadsheets, email and CAD the "
+      "task refers to, not a shell approximation of them."
+  )
+
+
+async def call_mcp(servers, name, arguments):
+  """Calls an MCP tool by qualified name and returns its text result."""
+  if name == "mcp_list":
+    rows = [
+        f"{server_name}__{t['name']}: {t['description'][:200]}"
+        for server_name, server in servers.items()
+        for t in server.tools
+    ]
+    return "\n".join(rows) or "error: the task serves no MCP tools"
+  server_name, _, tool_name = name.partition("__")
+  server = servers.get(server_name)
+  if server is None or not tool_name:
+    return f"error: there is no MCP tool named {name}"
+  if not isinstance(arguments, dict):
+    arguments = {}
+  try:
+    return clip(await server.call(tool_name, arguments))
+  except (taskbridge.TaskError, taskbridge.MCPError, ValueError) as exc:
+    return f"error: {type(exc).__name__}: {exc}"
+
+
+async def run_tool(session, fn, servers=None):
   """Executes a single tool call in the task container and returns its output.
 
   Rewrites `fn["arguments"]` as canonical JSON (or `"{}"` if invalid) so the
@@ -195,6 +338,7 @@ async def run_tool(session, fn):
   Args:
     session: Active `taskbridge.Session` connected to the task container.
     fn: Function-call dictionary containing `name` and `arguments`.
+    servers: Dict of MCP server name to `MCPServer`, when the task serves any.
 
   Returns:
     The clipped tool output or error string to send back to the model.
@@ -224,6 +368,10 @@ async def run_tool(session, fn):
           f"wrote {await session.write_file(args['path'], args['content'])}"
           f" bytes to {args['path']}"
       )
+    if servers and (name == "mcp_list" or "__" in name or name == "mcp_call"):
+      arguments = args.get("arguments") if name == "mcp_call" else args
+      target = args.get("tool") if name == "mcp_call" else name
+      return await call_mcp(servers, str(target), arguments)
     return f"error: there is no tool named {name}"
   # ValueError: content with an unpaired surrogate
   except (taskbridge.TaskError, KeyError, ValueError) as exc:
@@ -341,8 +489,15 @@ async def solve(session):
   if not MODEL or not (os.environ.get("OPENAI_BASE_URL")
                        or os.environ.get("MODEL_BASE_URL")):
     return await skeleton_pass(session)
+  servers = await connect_mcp(session)
+  tools = TOOLS + mcp_tools(servers)
   messages = [
-      {"role": "system", "content": SYSTEM.format(workdir=session.workdir)},
+      {
+          "role": "system",
+          "content": SYSTEM.format(
+              workdir=session.workdir, mcp=mcp_prompt(servers)
+          ),
+      },
       {"role": "user", "content": session.instruction},
   ]
   # head: the start of an answer cut off at the output limit
@@ -357,7 +512,7 @@ async def solve(session):
           client.chat.completions.create(
               model=MODEL,
               messages=marked(messages),
-              tools=TOOLS,
+              tools=tools,
               tool_choice="none" if wrap_up else "auto",
               reasoning_effort=EFFORT,
               max_completion_tokens=MAX_OUTPUT_TOKENS,
@@ -412,7 +567,7 @@ async def solve(session):
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
-      content = await run_tool(session, call["function"])
+      content = await run_tool(session, call["function"], servers)
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )

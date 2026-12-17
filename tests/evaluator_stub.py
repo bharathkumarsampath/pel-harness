@@ -20,6 +20,8 @@ import json
 import pathlib
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 
 import websockets
 
@@ -74,6 +76,26 @@ def handle(request: dict) -> dict:
                 "size": len(data),
                 "truncated": False,
             }
+        if kind == "http":
+            data = base64.b64decode(request.get("body_b64") or "")
+            req = urllib.request.Request(
+                request["url"],
+                data=data or None,
+                method=request.get("method") or "POST",
+            )
+            for name, value in (request.get("headers") or {}).items():
+                req.add_header(name, value)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read()
+                return {
+                    "type": "result",
+                    "id": rid,
+                    "ok": True,
+                    "status": resp.status,
+                    "headers": dict(resp.headers),
+                    "body_b64": base64.b64encode(body).decode(),
+                    "truncated": False,
+                }
         if kind == "write_file":
             path = pathlib.Path(request["path"])
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,6 +104,17 @@ def handle(request: dict) -> dict:
                 fh.write(data)
             return {"type": "result", "id": rid, "ok": True, "size": len(data)}
         return {"type": "result", "id": rid, "ok": False, "error": f"no {kind}"}
+    except urllib.error.HTTPError as exc:  # a 4xx/5xx is a normal answer
+        body = exc.read()
+        return {
+            "type": "result",
+            "id": rid,
+            "ok": True,
+            "status": exc.code,
+            "headers": dict(exc.headers or {}),
+            "body_b64": base64.b64encode(body).decode(),
+            "truncated": False,
+        }
     except (OSError, subprocess.SubprocessError, KeyError, ValueError) as exc:
         return {"type": "result", "id": rid, "ok": False, "error": str(exc)}
 
@@ -122,7 +155,17 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8799)
     ap.add_argument("--timeout", type=float, default=180.0)
+    ap.add_argument(
+        "--mcp",
+        default="",
+        help="URL of a stub MCP server to offer the harness, e.g. "
+        "http://127.0.0.1:8901/mcp/",
+    )
     args = ap.parse_args()
+    if args.mcp:
+        TASK["mcp_servers"] = [
+            {"name": "codes", "url": args.mcp, "transport": "streamable-http"}
+        ]
     return asyncio.run(run(args.port, args.timeout))
 
 

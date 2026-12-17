@@ -4,6 +4,8 @@ An entry for [Physical-Engineering's Last Exam](https://www.kaggle.com/competiti
 a tool-calling agent harness that runs inside the task container over the
 competition's serve protocol.
 
+Repository: https://github.com/bharathkumarsampath/pel-harness
+
 **State: skeleton.** The protocol, the container wiring and the tool loop work
 and are tested locally. No dev-set run has been made, so `artifacts/` is empty
 and the entry cannot be submitted yet. `docs/SUBMISSION_CONTRACT.md` lists what
@@ -18,8 +20,11 @@ harness.py                the agent loop
 taskbridge.py             the reference protocol client (vendored, Apache-2.0)
 docs/SUBMISSION_CONTRACT.md   what a submission is, read off the competition's docs
 docs/STAGE1_WRITEUP_OUTLINE.md  the writeup outline and the evidence it needs
+docs/WRITEUP.md           the writeup skeleton, with every gap marked
+docs/CROSS_MODEL.md       running the same harness on a second model family
 tests/model_stub.py       a stand-in OpenAI-compatible endpoint
 tests/evaluator_stub.py   a stand-in evaluator that speaks the serve protocol
+tests/mcp_stub.py         a stand-in MCP server for a task's project app
 artifacts/                dev-set exports (empty until eval/run.py has run)
 ```
 
@@ -29,6 +34,12 @@ The model gets the task instruction and three tools that act in the task
 container: `bash`, `read_file`, `write_file`. Each tool call runs there and its
 result goes back to the model, until the model answers without a tool call. That
 answer is the final message.
+
+When the task serves its project apps over MCP (12 of the 29 dev tasks do:
+documents, spreadsheets, email, CAD), those tools are offered too: one function
+per tool while the whole catalog fits in 40,000 characters of schema JSON, and
+`mcp_list` plus `mcp_call` past that. A server that fails to start is logged and
+left out rather than taking the task down.
 
 Around that loop:
 
@@ -48,7 +59,8 @@ repository.
 
 ## Run it locally
 
-Two stand-in tests, no Docker and no model key needed:
+Three stand-in tests, no Docker and no model key needed. Each prints the final
+message the grader would receive.
 
 ```bash
 uv venv && uv pip install -r requirements.txt
@@ -63,10 +75,19 @@ python tests/model_stub.py --port 8899 &
 MODEL_NAME=stub MODEL_BASE_URL=http://127.0.0.1:8899/v1 MODEL_API_KEY=stub \
   PORT=8800 python serve.py &
 python tests/evaluator_stub.py --port 8800
+
+# 3. the MCP path: the model calls a tool the task serves, not the shell
+python tests/mcp_stub.py --port 8901 &
+python tests/model_stub.py --port 8899 --tool codes__lookup_code \
+  --arguments '{"clause":"310.16"}' &
+MODEL_NAME=stub MODEL_BASE_URL=http://127.0.0.1:8899/v1 MODEL_API_KEY=stub \
+  PORT=8800 python serve.py &
+python tests/evaluator_stub.py --port 8800 --mcp http://127.0.0.1:8901/mcp/
 ```
 
-Both print the final message the grader would receive and leave their files in
-`/tmp/stub-work/`.
+In test 2 the tool writes `/tmp/stub-work/model.txt`; in test 3 the MCP stub
+prints the `tools/call` it received, which is the proof the call went through
+the protocol and not around it.
 
 ## Against the real kit
 
