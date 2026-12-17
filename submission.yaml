@@ -1,0 +1,12 @@
+# Submission manifest for Physical-Engineering's Last Exam.
+#
+# model_api must be one of the sponsored `google-cloud/<id>` models from
+# docs/models.md in google-research/ple. It is a placeholder until the harness
+# is scored on a dev subset; the id here must match the model the Writeup
+# reports for Stage 2.
+name: pel-harness
+model_api: google-cloud/claude-opus-5-5
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
