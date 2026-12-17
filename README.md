@@ -25,6 +25,7 @@ docs/CROSS_MODEL.md       running the same harness on a second model family
 tests/model_stub.py       a stand-in OpenAI-compatible endpoint
 tests/evaluator_stub.py   a stand-in evaluator that speaks the serve protocol
 tests/mcp_stub.py         a stand-in MCP server for a task's project app
+tests/loop_tests.py       unit tests for the wrap-up and context-shortening paths
 artifacts/                dev-set exports (empty until eval/run.py has run)
 ```
 
@@ -83,6 +84,12 @@ python tests/model_stub.py --port 8899 --tool codes__lookup_code \
 MODEL_NAME=stub MODEL_BASE_URL=http://127.0.0.1:8899/v1 MODEL_API_KEY=stub \
   PORT=8800 python serve.py &
 python tests/evaluator_stub.py --port 8800 --mcp http://127.0.0.1:8901/mcp/
+```
+
+The two branches the stand-in evaluator never reaches have unit tests:
+
+```bash
+python tests/loop_tests.py     # wrap-up phase, context shortening, clipping
 ```
 
 In test 2 the tool writes `/tmp/stub-work/model.txt`; in test 3 the MCP stub
